@@ -44,6 +44,19 @@ class Viewfinder(QWidget):
         self.show_info = True
         self.motion_armed = False
         self.motion_level = 0.0
+        # microphone indicator
+        self.mic_level = 0.0          # 0..1 meter
+        self.mic_peak = 0.0
+        self.mic_threshold = 0.4      # meter level that counts as "sound"
+        self.mic_live = False         # mic is open (being monitored)
+        self.mic_pinned = False       # always show (e.g. while recording with audio)
+        self.mic_muted = False        # recording without audio
+        self.mic_name = ""
+        self._mic_until = 0.0
+        self._mic_hot = 0
+        self._mic_opacity = 0.0
+        self._clip_until = 0.0
+        self._mic_anim = QTimer(self, interval=33, timeout=self._mic_fade)
         self._flash = 0.0
         self._toast = ""
         self._toast_until = 0.0
@@ -75,6 +88,93 @@ class Viewfinder(QWidget):
         self._flash_anim.setStartValue(0.85)
         self._flash_anim.setEndValue(0.0)
         self._flash_anim.start()
+
+    def set_mic(self, level: float, peak: float):
+        self.mic_level, self.mic_peak = level, peak
+        now = time.monotonic()
+        self._mic_hot = self._mic_hot + 1 if level >= self.mic_threshold else 0
+        if self.mic_live and self._mic_hot >= 2:  # ~66 ms of sound, not a single click
+            self._mic_until = now + 1.5       # pop up, linger a moment after sound stops
+        if peak >= 0.98:
+            self._clip_until = now + 0.8
+        if not self._mic_anim.isActive() and (self._mic_wanted() or self._mic_opacity > 0):
+            self._mic_anim.start()
+        if self._mic_opacity > 0:
+            self.update(self._mic_rect().toAlignedRect().adjusted(-2, -2, 2, 2))
+
+    def _mic_wanted(self) -> bool:
+        return self.mic_pinned or (self.mic_live and time.monotonic() < self._mic_until)
+
+    def _mic_fade(self):
+        target = 1.0 if self._mic_wanted() else 0.0
+        step = 0.18 if target > self._mic_opacity else 0.06
+        if abs(target - self._mic_opacity) <= step:
+            self._mic_opacity = target
+            if target == 0.0:
+                self._mic_anim.stop()
+        else:
+            self._mic_opacity += step if target > self._mic_opacity else -step
+        self.update(self._mic_rect().toAlignedRect().adjusted(-2, -2, 2, 2))
+
+    def _mic_rect(self) -> QRectF:
+        y = 48 if self.motion_armed else 14
+        return QRectF(self.width() - 196, y, 182, 30)
+
+    def _paint_mic(self, p: QPainter):
+        if self._mic_opacity <= 0.01:
+            return
+        p.save()
+        p.setOpacity(self._mic_opacity)
+        r = self._mic_rect()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(0, 0, 0, 160))
+        p.drawRoundedRect(r, 15, 15)
+        # mic glyph
+        cx, cy = r.left() + 20, r.center().y()
+        hot = self.mic_live and not self.mic_muted and self.mic_level >= self.mic_threshold
+        col = QColor("#7ee08f") if hot else QColor(230, 230, 230)
+        if self.mic_muted:
+            col = QColor(160, 160, 160)
+        p.setBrush(col)
+        p.drawRoundedRect(QRectF(cx - 4, cy - 9, 8, 12), 4, 4)
+        pen = QPen(col, 1.8)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawArc(QRectF(cx - 7, cy - 6, 14, 12), 200 * 16, 140 * 16)
+        p.drawLine(QPointF(cx, cy + 6), QPointF(cx, cy + 9))
+        if self.mic_muted:
+            p.setPen(QPen(ACCENT, 2.2))
+            p.drawLine(QPointF(cx - 8, cy - 9), QPointF(cx + 8, cy + 9))
+            p.setPen(QColor(200, 200, 200))
+            f = QFont()
+            f.setPointSize(9)
+            p.setFont(f)
+            p.drawText(r.adjusted(36, 0, -8, 0), Qt.AlignmentFlag.AlignVCenter, "Mic off")
+            p.restore()
+            return
+        # level segments
+        n = 14
+        x0, w = r.left() + 36, r.width() - 50
+        seg = w / n
+        lit = int(round(self.mic_level * n))
+        for i in range(n):
+            frac = (i + 1) / n
+            if i < lit:
+                c = QColor("#5ad17a") if frac < 0.7 else QColor("#ffd34d") if frac < 0.9 else ACCENT
+            else:
+                c = QColor(255, 255, 255, 40)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(c)
+            p.drawRoundedRect(QRectF(x0 + i * seg + 1, cy - 6, seg - 2.5, 12), 1.5, 1.5)
+        # sensitivity marker
+        mx = x0 + self.mic_threshold * w
+        p.setPen(QPen(QColor(255, 255, 255, 150), 1))
+        p.drawLine(QPointF(mx, cy - 9), QPointF(mx, cy + 9))
+        if time.monotonic() < self._clip_until:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(ACCENT)
+            p.drawEllipse(QPointF(r.right() - 9, cy), 4, 4)
+        p.restore()
 
     def toast(self, text: str, secs: float = 2.5):
         self._toast = text
@@ -161,6 +261,8 @@ class Viewfinder(QWidget):
             p.setPen(QColor("white"))
             p.drawText(box.adjusted(0, 2, 0, -6), Qt.AlignmentFlag.AlignCenter, "MOTION ARMED")
 
+        self._paint_mic(p)
+
         if self.zoom > 1.01:
             f = QFont()
             f.setPointSize(11)
@@ -236,6 +338,37 @@ class Viewfinder(QWidget):
 
     def mouseDoubleClickEvent(self, e):
         self.resetZoom.emit()
+
+
+# ---------------------------------------------------------------------------
+class LevelBar(QWidget):
+    """Small horizontal mic meter with a draggable-looking threshold marker."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(14)
+        self.setMinimumWidth(60)
+        self.level = 0.0
+        self.threshold = 0.4
+
+    def set_level(self, v: float):
+        self.level = v
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0, 3, 0, -3)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#2a2c33"))
+        p.drawRoundedRect(r, 4, 4)
+        hot = self.level >= self.threshold
+        p.setBrush(QColor("#5ad17a") if hot else QColor("#8a8f9a"))
+        p.drawRoundedRect(QRectF(r.left(), r.top(), r.width() * self.level, r.height()), 4, 4)
+        x = r.left() + r.width() * self.threshold
+        p.setPen(QPen(QColor("white"), 2))
+        p.drawLine(QPointF(x, 0), QPointF(x, self.height()))
+        p.end()
 
 
 # ---------------------------------------------------------------------------

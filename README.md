@@ -19,6 +19,14 @@ kernel's V4L2 API from pure Python.
 - **Video**: MP4 with AAC audio, with a choice of microphone and quality. You can **pause and resume**, and **take photos while recording**.
   Kamera checks once whether your GPU can encode H.264 and uses it if so. Otherwise it records MPEG-4,
   which is fast on any CPU. Motion JPEG (MKV) is also available.
+- **External microphones**: the default *Auto* mode uses a plugged-in mic (3.5 mm jack, USB, Bluetooth or headset)
+  and falls back to the built-in one. Kamera notices plugging and unplugging, including jack sensing via PipeWire/PulseAudio,
+  and shows a pop-up naming the mic it switched to. If a mic is unplugged mid-recording, recording continues on the next best mic.
+- **Mic indicator**: a live level meter on the preview pops up when the mic hears something and stays visible while recording.
+  It shows a muted state when audio is off and a red dot when the input clips. The mic is only opened in Video mode or while recording.
+- **Mic settings**: input volume, plus **sensitivity**, which sets how far above the background noise a sound must be before the
+  indicator reacts. Kamera tracks each mic's noise floor, so steady hum or hiss doesn't keep it lit.
+  A live meter in the settings shows the trigger level.
 - **Time-lapse**: one frame every *N* seconds, played back at 30 fps
 - **Motion capture**: takes a photo automatically when something moves. Sensitivity and cooldown are adjustable, and a live motion meter shows the current level.
 - **Date/time stamp** burned into photos and videos (optional)
@@ -80,6 +88,7 @@ library. `install.sh` handles that for you. Captures go to `~/Pictures/Kamera` b
 | [ / ] | Previous / next filter |
 | + / − / 0 | Zoom in / out / reset |
 | M / G / T | Mirror / grid / cycle self-timer |
+| A | Record audio on / off |
 | F or F11 | Fullscreen |
 | Tab | Show / hide side panel |
 | Ctrl+Shift+C | Copy frame to clipboard |

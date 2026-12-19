@@ -25,11 +25,12 @@ except ImportError:  # pragma: no cover
     QVideoFrameInput = None
 
 from . import __version__
+from .audio import AUTO, DEFAULT, MicDirectory, MicMonitor
 from .encoders import CODECS, H264Probe
 from .filters import FILTERS
 from .processing import FramePipeline, Look, Result, filter_thumbnails
 from .sounds import Sounds
-from .widgets import (PHOTO_EXT, VIDEO_EXT, Gallery, HardwareControls, ShutterButton, Viewer,
+from .widgets import (PHOTO_EXT, VIDEO_EXT, Gallery, HardwareControls, LevelBar, ShutterButton, Viewer,
                       Viewfinder, thumb_path_for, trash_file)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -46,6 +47,7 @@ SHORTCUTS = [
     ("M", "Mirror"),
     ("G", "Rule-of-thirds grid"),
     ("T", "Cycle self-timer"),
+    ("A", "Record audio on / off"),
     ("F / F11", "Fullscreen"),
     ("Tab", "Show / hide side panel"),
     ("Ctrl+Shift+C", "Copy current frame to clipboard"),
@@ -128,10 +130,24 @@ class MainWindow(QMainWindow):
         self.sink.videoFrameChanged.connect(self._on_frame)
         self.media_devices = QMediaDevices(self)
         self.media_devices.videoInputsChanged.connect(self._devices_changed)
-        self.media_devices.audioInputsChanged.connect(self._fill_mics)
+        # microphones: discovery/hotplug + live level metering
+        self.mics = MicDirectory(self)
+        self._known_mics: set[str] | None = None
+        self.mic_mon = MicMonitor(self)
+        self.mic_mon.level.connect(self._on_mic_level)
+        self.mic_mon.failed.connect(lambda m: self.view.toast(m, 3))
 
+        self.rec_timelapse = False
+        self.audio_input = None
+        self.rec_mic_id = None
+        self._floor = None
+        self._floor_dev = None
+        self._mic_margin = 0.21
+        self._mic_min = 0.23
         self._build_ui()
         self._load_settings()
+        self.mics.changed.connect(self._mics_changed)
+        self._mics_changed()
         self._shortcuts()
         self._fill_devices(select=self.settings.value("camera/device", "", str))
 
@@ -230,6 +246,10 @@ class MainWindow(QMainWindow):
         self.timer_btn.setToolTip("Self-timer (T)")
         self.timer_btn.clicked.connect(self._cycle_timer)
         bl.addWidget(self.timer_btn)
+        self.mic_btn = QToolButton(objectName="chip")
+        self.mic_btn.setToolTip("Record audio on/off (A)")
+        self.mic_btn.clicked.connect(lambda: self.mic_cb.toggle())
+        bl.addWidget(self.mic_btn)
         bl.addStretch(1)
 
         def tb(text, tip, slot, checkable=False):
@@ -391,8 +411,22 @@ class MainWindow(QMainWindow):
         f = QFormLayout(g)
         self.mic_cb = QCheckBox("Record audio")
         self.mic_cb.setChecked(True)
+        self.mic_cb.toggled.connect(self._mic_toggled)
         self.mic_combo = QComboBox()
+        self.mic_combo.setToolTip("Auto picks a plugged-in external mic (jack, USB, Bluetooth) "
+                                  "and falls back to the built-in one")
         self._fill_mics()
+        self.mic_combo.activated.connect(lambda _i: self._update_mic())
+        self.mic_vol = self._slider(0, 100, 100, self._set_mic_volume, "%")
+        self.mic_vol.setToolTip("Recording level for the microphone")
+        self.mic_sens = self._slider(0, 100, 60, self._set_mic_sens)
+        self.mic_sens.setToolTip("How much louder than the background noise a sound must be\n"
+                                 "for the mic indicator to pop up. Higher = reacts to quieter sounds.\n"
+                                 "The white line on the meter shows the current trigger level.")
+        self.mic_bar = LevelBar()
+        self.mic_ind_cb = QCheckBox("Show mic indicator on preview")
+        self.mic_ind_cb.setChecked(True)
+        self.mic_ind_cb.toggled.connect(lambda _b: self._update_mic())
         self.vq_combo = QComboBox()
         for label, q in (("Low", QMediaRecorder.Quality.LowQuality), ("Normal", QMediaRecorder.Quality.NormalQuality),
                          ("High", QMediaRecorder.Quality.HighQuality), ("Very high", QMediaRecorder.Quality.VeryHighQuality)):
@@ -404,6 +438,10 @@ class MainWindow(QMainWindow):
         self.tl_spin.setSuffix(" s")
         f.addRow(self.mic_cb)
         f.addRow("Microphone", self.mic_combo)
+        f.addRow("Input volume", self.mic_vol)
+        f.addRow("Sensitivity", self.mic_sens)
+        f.addRow("Level", self.mic_bar)
+        f.addRow(self.mic_ind_cb)
         f.addRow("Quality", self.vq_combo)
         self.codec_combo = QComboBox()
         for key, (label, *_rest) in CODECS.items():
@@ -478,6 +516,7 @@ class MainWindow(QMainWindow):
         sc("M", self.mirror_btn.toggle)
         sc("G", self.grid_btn.toggle)
         sc("T", self._cycle_timer)
+        sc("A", lambda: self.mic_cb.toggle())
         sc(["F", "F11"], self.toggle_fullscreen)
         sc("Tab", self.panel_btn.toggle)
         sc("Ctrl+Shift+C", self.copy_frame)
@@ -514,6 +553,11 @@ class MainWindow(QMainWindow):
         self._combo_data(self.burst_combo, i("photo/burst", 1))
         self._combo_data(self.timer_combo, i("photo/timer", 0))
         self.mic_cb.setChecked(b("video/mic", True))
+        self._combo_data(self.mic_combo, s.value("video/microphone", AUTO, str))
+        self.mic_vol.slider.setValue(i("video/mic_volume", 100))
+        self.mic_sens.slider.setValue(i("video/mic_sens", 60))
+        self.mic_ind_cb.setChecked(b("video/mic_indicator", True))
+        self._set_mic_sens(self.mic_sens.slider.value())
         self._combo_data(self.vq_combo, QMediaRecorder.Quality(i("video/quality", 3)))
         self.tl_spin.setValue(float(s.value("video/timelapse", 2.0)))
         self._combo_data(self.codec_combo, s.value("video/codec", "auto", str))
@@ -552,7 +596,10 @@ class MainWindow(QMainWindow):
         s.setValue("photo/burst", self.burst_combo.currentData())
         s.setValue("photo/timer", self.timer_combo.currentData())
         s.setValue("video/mic", self.mic_cb.isChecked())
-        s.setValue("video/mic_id", self.mic_combo.currentData() or "")
+        s.setValue("video/microphone", self._mic_choice())
+        s.setValue("video/mic_volume", self.mic_vol.slider.value())
+        s.setValue("video/mic_sens", self.mic_sens.slider.value())
+        s.setValue("video/mic_indicator", self.mic_ind_cb.isChecked())
         s.setValue("video/quality", int(self.vq_combo.currentData().value))
         s.setValue("video/timelapse", self.tl_spin.value())
         s.setValue("video/codec", self.codec_combo.currentData())
@@ -806,6 +853,8 @@ class MainWindow(QMainWindow):
         idx = ("photo", "video", "timelapse").index(mode)
         self.mode_group.button(idx).setChecked(True)
         self.shutter.set_state(mode, False)
+        self.rec_timelapse = False
+        self._update_mic()
 
     def _update_timer_btn(self):
         n = self.timer_combo.currentData() or 0
@@ -931,12 +980,12 @@ class MainWindow(QMainWindow):
         self.rec_session.setVideoFrameInput(self.frame_input)
         self.audio_input = None
         if self.mic_cb.isChecked() and not timelapse:
-            dev = next((d for d in QMediaDevices.audioInputs()
-                        if bytes(d.id()).decode(errors="replace") == self.mic_combo.currentData()),
-                       QMediaDevices.defaultAudioInput())
-            if not dev.isNull():
-                self.audio_input = QAudioInput(dev, self)
+            mic = self.mics.resolve(self._mic_choice())
+            if mic is not None:
+                self.audio_input = QAudioInput(mic.device, self)
+                self.audio_input.setVolume(self.mic_vol.slider.value() / 100)
                 self.rec_session.setAudioInput(self.audio_input)
+                self.rec_mic_id = mic.id
         rec = QMediaRecorder(self)
         self.rec_session.setRecorder(rec)
         self.rec_codec = self._codec()
@@ -978,6 +1027,7 @@ class MainWindow(QMainWindow):
         self.dev_combo.setEnabled(False)
         self._rec_ui_timer.start()
         self._update_rec_ui()
+        self._update_mic()
 
     def _feed_recorder(self, img: QImage):
         if self.rec_paused or self.recorder is None:
@@ -1045,6 +1095,8 @@ class MainWindow(QMainWindow):
         self.fmt_combo.setEnabled(True)
         self.dev_combo.setEnabled(True)
         self._pending_video = self.rec_path
+        self.audio_input = None
+        self._update_mic()
 
     def _rec_error(self, _err, text):
         if self.recorder is not None and self.recorder is self.sender():
@@ -1095,12 +1147,121 @@ class MainWindow(QMainWindow):
 
     def _fill_mics(self):
         cur = self.mic_combo.currentData() if self.mic_combo.count() else \
-            self.settings.value("video/mic_id", "", str)
+            self.settings.value("video/microphone", AUTO, str)
+        self.mic_combo.blockSignals(True)
         self.mic_combo.clear()
-        self.mic_combo.addItem("System default", "")
-        for d in QMediaDevices.audioInputs():
-            self.mic_combo.addItem(d.description(), bytes(d.id()).decode(errors="replace"))
-        self._combo_data(self.mic_combo, cur)
+        self.mic_combo.addItem("Auto (prefer external)", AUTO)
+        self.mic_combo.addItem("System default", DEFAULT)
+        for m in self.mics.mics():
+            label = m.name.replace("Comet Lake PCH-LP cAVS ", "")
+            if not m.plugged:
+                label += " (unplugged)"
+            elif m.external:
+                label += "  · external"
+            self.mic_combo.addItem(label, m.id)
+            self.mic_combo.setItemData(self.mic_combo.count() - 1, m.name, Qt.ItemDataRole.ToolTipRole)
+        idx = self.mic_combo.findData(cur)
+        self.mic_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.mic_combo.blockSignals(False)
+
+    def _mic_choice(self) -> str:
+        c = self.mic_combo.currentData()
+        return AUTO if c is None else c
+
+    def _mics_changed(self):
+        mics = self.mics.mics()
+        plugged = {m.id: m for m in mics if m.plugged}
+        before = self._known_mics
+        self._known_mics = set(plugged)
+        self._fill_mics()
+        if before is not None:
+            choice = self._mic_choice()
+            for mid in self._known_mics - before:
+                m = plugged[mid]
+                using = choice == AUTO and m.external
+                self.view.toast(f"🎙 {self._short(m.name)} connected" + (" — using it" if using else ""), 3)
+            for mid in before - self._known_mics:
+                self.view.toast("🎙 Microphone disconnected — switched to "
+                                + self._short(self.mics.resolve(choice).name if self.mics.resolve(choice) else "none"), 3)
+            # keep a recording going on the new mic if its mic vanished
+            if self.recorder is not None and getattr(self, "audio_input", None) is not None \
+                    and getattr(self, "rec_mic_id", None) not in plugged:
+                mic = self.mics.resolve(choice)
+                if mic is not None:
+                    self.audio_input.setDevice(mic.device)
+                    self.rec_mic_id = mic.id
+        self._update_mic()
+
+    @staticmethod
+    def _short(name: str) -> str:
+        return name.replace("Comet Lake PCH-LP cAVS ", "")
+
+    def _update_mic(self):
+        """Open the mic for metering only when it matters: video mode with audio
+        on, or while recording with audio. Closed otherwise (privacy)."""
+        recording_audio = self.recorder is not None and getattr(self, "audio_input", None) is not None
+        want = recording_audio or (self.mode == "video" and self.mic_cb.isChecked() and self.recorder is None)
+        self.mics.set_polling(self.mode == "video" or self.recorder is not None)
+        mic = None
+        if want:
+            mic = self.mics.resolve(self._mic_choice())
+        if mic is not None:
+            if recording_audio and self.mic_mon.device_id != getattr(self, "rec_mic_id", None):
+                mic = next((m for m in self.mics.mics() if m.id == self.rec_mic_id), mic)
+            self.mic_mon.start(mic.device)
+        else:
+            self.mic_mon.stop()
+        show = self.mic_ind_cb.isChecked()
+        self.view.mic_live = show and mic is not None
+        self.view.mic_name = mic.name if mic else ""
+        self.view.mic_pinned = show and self.recorder is not None and not self.rec_timelapse
+        self.view.mic_muted = self.recorder is not None and not self.rec_timelapse and not recording_audio
+        self.view.set_mic(0.0, 0.0)
+        on = self.mic_cb.isChecked()
+        self.mic_btn.setText("Mic On" if on else "Mic Off")
+        self.mic_btn.setToolTip(f"Record audio: {'on' if on else 'off'} (A)"
+                                + (f"\nUsing: {self._short(mic.name)}" if mic else ""))
+        self.mic_btn.setVisible(self.mode == "video")
+        self.mic_bar.setToolTip(f"Live level of {self._short(mic.name)}" if mic else
+                                "Switch to Video mode to see the mic level")
+
+    def _mic_toggled(self, on: bool):
+        if self.recorder is None:
+            self._update_mic()
+            if self.mode == "video":
+                self.view.toast("Audio on" if on else "Audio off — videos will be silent", 1.6)
+
+    def _on_mic_level(self, level: float, peak: float):
+        # Track the mic's noise floor: falls fast, rises slowly (~4 s), so steady
+        # hum/hiss is ignored and only real sound (speech, music) counts as activity.
+        dev = self.mic_mon.device_id
+        if dev != self._floor_dev:
+            self._floor_dev, self._floor = dev, None
+        if dev is not None and level > 0:
+            if self._floor is None:
+                self._floor = level
+            elif level < self._floor:
+                self._floor += (level - self._floor) * 0.3
+            else:
+                self._floor += (level - self._floor) * 0.008
+        floor = self._floor or 0.0
+        t = min(0.97, max(self._mic_min, floor + self._mic_margin))
+        self.view.mic_threshold = t
+        self.mic_bar.threshold = t
+        self.view.set_mic(level, peak)
+        self.mic_bar.set_level(level)
+
+    def _set_mic_volume(self, v: int):
+        self.mic_mon.gain = v / 100
+        if self.recorder is not None and getattr(self, "audio_input", None) is not None:
+            self.audio_input.setVolume(v / 100)
+
+    def _set_mic_sens(self, v: int):
+        # how far above the background noise a sound must be (meter units; 0.1 = 6 dB)
+        # 100 → ~3 dB (reacts to whispers) … 60 → ~11 dB (speech) … 0 → ~27 dB (only loud sounds)
+        self._mic_margin = 0.05 + (1 - v / 100) * 0.4
+        # and never trigger on near-silence: -51 dBFS at 100 … -39 dBFS at 0
+        self._mic_min = 0.15 + (1 - v / 100) * 0.2
 
     # ============================================================= gallery
     def _update_last_thumb(self, path: str | None = None):
@@ -1181,6 +1342,7 @@ class MainWindow(QMainWindow):
                 QApplication.processEvents()
                 time.sleep(0.02)
         self._save_settings()
+        self.mic_mon.stop()
         self._stop_camera()
         self.pipe.shutdown()
         super().closeEvent(e)
