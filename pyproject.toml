@@ -1,0 +1,21 @@
+[project]
+name = "kamera"
+version = "1.0.0"
+description = "A smooth, feature-rich webcam app for Linux"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = ["PySide6-Addons>=6.8", "numpy"]
+
+[project.gui-scripts]
+kamera = "kamera.app:main"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["kamera"]
+
+[tool.setuptools.package-data]
+kamera = ["icon.svg"]

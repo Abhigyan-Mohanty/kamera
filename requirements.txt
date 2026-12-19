@@ -1,0 +1,2 @@
+PySide6-Addons>=6.8  # Qt Multimedia (pulls in PySide6-Essentials)
+numpy
