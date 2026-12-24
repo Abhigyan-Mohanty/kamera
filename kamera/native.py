@@ -59,9 +59,10 @@ class _Buffer(C.Structure):          # Py_buffer
                 ("strides", _P), ("suboffsets", _P), ("internal", _P)]
 
 
-_get_buffer = C.pythonapi.PyObject_GetBuffer
+_py = C.PyDLL(None)                   # our own handle: C.pythonapi's prototypes are shared by the whole process
+_get_buffer = _py.PyObject_GetBuffer
 _get_buffer.argtypes, _get_buffer.restype = (C.py_object, C.POINTER(_Buffer), C.c_int), C.c_int
-_release_buffer = C.pythonapi.PyBuffer_Release
+_release_buffer = _py.PyBuffer_Release
 _release_buffer.argtypes, _release_buffer.restype = (C.POINTER(_Buffer),), None
 
 
