@@ -6,12 +6,16 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
-import numpy as np
 from PySide6.QtCore import QDateTime, QObject, QPointF, QRect, Qt, Signal, Slot
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QTransform
 from PySide6.QtMultimedia import QVideoFrame, QVideoFrameFormat
 
-from . import filters
+from . import native
+
+if native.lib is None:
+    import numpy as np
+
+    from . import filters
 
 
 @dataclass
@@ -32,7 +36,7 @@ class Look:
     motion: bool = False
 
     def needs_pixels(self) -> bool:
-        return bool(filters.FILTERS.get(self.filter) or self.brightness or self.contrast
+        return bool(native.FILTER_IDS.get(self.filter) or self.brightness or self.contrast
                     or self.saturation or self.warmth or self.vignette)
 
 
@@ -86,8 +90,8 @@ def apply_look_array(a: np.ndarray, look: Look) -> np.ndarray:
     return out
 
 
-def geometry(img: QImage, look: Look) -> QImage:
-    """Zoom/pan, mirror/flip and rotate."""
+def zoomed(img: QImage, look: Look) -> QImage:
+    """Zoom/pan. Qt's smooth scaler is native and threaded already."""
     if look.zoom > 1.001:
         w, h = img.width(), img.height()
         cw, ch = int(w / look.zoom), int(h / look.zoom)
@@ -95,6 +99,12 @@ def geometry(img: QImage, look: Look) -> QImage:
         cy = min(max(look.pan_y * h, ch / 2), h - ch / 2)
         img = img.copy(QRect(int(cx - cw / 2), int(cy - ch / 2), cw, ch)).scaled(
             w, h, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    return img
+
+
+def geometry(img: QImage, look: Look) -> QImage:
+    """Zoom/pan, mirror/flip and rotate."""
+    img = zoomed(img, look)
     if look.mirror or look.flip:
         if hasattr(img, "flipped"):
             o = Qt.Orientation(0)
@@ -151,7 +161,76 @@ class Result:
     seq: int
     image: QImage
     preview: QImage | None = None      # small un-filtered frame for filter thumbnails
-    motion_gray: np.ndarray | None = None
+    motion_gray: object | None = None  # small grey frame, for motion_level()
+
+
+def _preview(img: QImage) -> QImage:
+    return img.scaled(128, 72, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                      Qt.TransformationMode.SmoothTransformation)
+
+
+def _motion_gray(img: QImage):
+    small = img.scaled(160, 90, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.FastTransformation)
+    if native.lib:
+        return native.gray(small)
+    return filters.gray(qimage_to_array(small)).astype(np.int16)
+
+
+def motion_level(prev, cur) -> float:
+    """Share of the picture that changed between two `motion_gray` frames."""
+    if native.lib:
+        return native.motion(prev, cur) if len(prev) == len(cur) else 0.0
+    return float((abs(cur - prev) > 28).mean()) if prev.shape == cur.shape else 0.0
+
+
+def process(frame: QVideoFrame, look: Look, seq: int, want_preview: bool) -> Result:
+    if native.lib:
+        return _process_native(frame, look, seq, want_preview)
+    img = decode(frame)
+    if img.isNull():
+        return Result(seq, QImage())
+    return _process_qt(img, look, seq, want_preview)
+
+
+def _process_native(frame, look, seq, want_preview) -> Result:
+    turned = look.mirror or look.flip or look.rotation
+    colour = look.needs_pixels()
+    # The decoded frame may live in reused memory as long as a later step copies it.
+    img = native.decode(frame, temporary=bool(turned or colour or look.zoom > 1.001))
+    if img is None:
+        img = decode(frame)
+        if img.isNull():
+            return Result(seq, QImage())
+    img = zoomed(img, look)
+    res = Result(seq, img)
+    if want_preview or look.motion:       # these need the frame turned but not coloured
+        if turned:
+            img, turned = native.apply(img, look, colour=False), None
+        if want_preview:
+            res.preview = _preview(img)
+        if look.motion:
+            res.motion_gray = _motion_gray(img)
+    if turned or colour:
+        img = native.apply(img, look, geometry=bool(turned), colour=colour)
+    if look.timestamp:
+        img = stamp(img)
+    res.image = img
+    return res
+
+
+def _process_qt(img, look, seq, want_preview) -> Result:
+    img = geometry(img, look)
+    res = Result(seq, img)
+    if want_preview:
+        res.preview = _preview(img)
+    if look.motion:
+        res.motion_gray = _motion_gray(img)
+    if look.needs_pixels():
+        img = array_to_qimage(apply_look_array(qimage_to_array(img), look))
+    if look.timestamp:
+        img = stamp(img)
+    res.image = img
+    return res
 
 
 class FramePipeline(QObject):
@@ -171,25 +250,7 @@ class FramePipeline(QObject):
 
     def _job(self, frame, look, seq, want_preview):
         try:
-            img = decode(frame)
-            if img.isNull():
-                self.done.emit(Result(seq, QImage()))
-                return
-            img = geometry(img, look)
-            res = Result(seq, img)
-            if want_preview:
-                res.preview = img.scaled(128, 72, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                                         Qt.TransformationMode.SmoothTransformation)
-            if look.motion:
-                small = img.scaled(160, 90, Qt.AspectRatioMode.IgnoreAspectRatio,
-                                   Qt.TransformationMode.FastTransformation)
-                res.motion_gray = filters.gray(qimage_to_array(small)).astype(np.int16)
-            if look.needs_pixels():
-                img = array_to_qimage(apply_look_array(qimage_to_array(img), look))
-            if look.timestamp:
-                img = stamp(img)
-            res.image = img
-            self.done.emit(res)
+            self.done.emit(process(frame, look, seq, want_preview))
         except Exception as e:  # never let a bad frame kill the pipeline
             print("kamera: frame error:", e)
             self.done.emit(Result(seq, QImage()))
@@ -199,6 +260,9 @@ class FramePipeline(QObject):
 
 
 def filter_thumbnails(base: QImage) -> dict[str, QImage]:
+    if native.lib:
+        base = base.convertToFormat(QImage.Format.Format_RGB32)
+        return {n: native.apply(base, Look(filter=n), geometry=False) for n in native.FILTER_IDS}
     a = qimage_to_array(base)
     out = {}
     for name, fn in filters.FILTERS.items():

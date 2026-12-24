@@ -1,4 +1,5 @@
-"""Image filters and adjustments, numpy only, tuned for real-time use.
+"""Image filters and adjustments in numpy: the fallback when the native library
+(native/src/fx.rs) is missing, and the reference it is tested against.
 
 All functions take and return an RGB uint8 array of shape (h, w, 3).
 Most work is done with 256-entry lookup tables and integer maths so a
@@ -164,7 +165,9 @@ def f_comic(a):
 def f_pixelate(a):
     h, w = a.shape[:2]
     s = max(4, w // 80)
-    small = a[s // 2::s, s // 2::s]
+    # a last cell cut off before its middle repeats its neighbour, so the size never changes
+    ys, xs = (np.arange((n + s - 1) // s).clip(max=max(0, n - s // 2 - 1) // s) * s + s // 2 for n in (h, w))
+    small = a[ys.clip(max=h - 1)][:, xs.clip(max=w - 1)]
     big = np.repeat(np.repeat(small, s, axis=0), s, axis=1)
     return np.ascontiguousarray(big[:h, :w])
 

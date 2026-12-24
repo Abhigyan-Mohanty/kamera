@@ -7,9 +7,13 @@ import re
 import shutil
 from dataclasses import dataclass
 
-import numpy as np
 from PySide6.QtCore import QObject, QProcess, QTimer, Signal
 from PySide6.QtMultimedia import QAudioDevice, QAudioFormat, QAudioSource, QMediaDevices
+
+from . import native
+
+if native.lib is None:
+    import numpy as np
 
 AUTO = "auto"          # prefer an external mic, else the system default
 DEFAULT = ""           # whatever the system default is
@@ -191,6 +195,15 @@ class MicMonitor(QObject):
         if not data:
             return
         sf = self._fmt.sampleFormat()
+        if native.lib:
+            kind = {QAudioFormat.SampleFormat.Float: 0, QAudioFormat.SampleFormat.Int16: 1,
+                    QAudioFormat.SampleFormat.Int32: 2}.get(sf, 3)
+            n, total, peak = native.level(data, kind)
+            if n > 0:
+                self._rms_acc += total
+                self._n_acc += n
+                self._peak = max(self._peak, peak)
+            return
         if sf == QAudioFormat.SampleFormat.Float:
             a = np.frombuffer(data, np.float32)
         elif sf == QAudioFormat.SampleFormat.Int16:

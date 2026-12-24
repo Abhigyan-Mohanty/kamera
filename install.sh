@@ -14,11 +14,24 @@ if [[ "${1:-}" == "--uninstall" ]]; then
   exit 0
 fi
 
+# The pixel work is a small Rust library. Without a Rust toolchain Kamera still runs, on numpy.
+CARGO="${CARGO:-$HOME/.cargo/bin/cargo}"
+[[ -x "$CARGO" ]] || CARGO="$(command -v cargo || true)"
+LIB="$SRC/kamera/libkamera_core.so"
+if [[ -n "$CARGO" ]] && (cd "$SRC/native" && "$CARGO" build --release --locked); then
+  # Replace the file rather than write into it: a running Kamera may have it mapped.
+  cp "$SRC/native/target/release/libkamera_core.so" "$LIB.new" && mv -f "$LIB.new" "$LIB"
+elif [[ -f "$LIB" ]]; then
+  echo "  ⚠ Could not build the Rust library; using the one built earlier."
+else
+  echo "  ⚠ Could not build the Rust library (get Rust from https://rustup.rs); filters will use numpy, which is slower."
+fi
+
 echo "→ Creating environment in $APP_DIR"
 mkdir -p "$APP_DIR" "$(dirname "$BIN")" "$(dirname "$DESKTOP")" "$(dirname "$ICON")"
 if command -v uv >/dev/null 2>&1; then
   uv venv -q --allow-existing "$APP_DIR/venv"
-  uv pip install -q --python "$APP_DIR/venv/bin/python" "$SRC"
+  uv pip install -q --reinstall-package kamera --refresh-package kamera --python "$APP_DIR/venv/bin/python" "$SRC"
 else
   python3 -m venv "$APP_DIR/venv"
   "$APP_DIR/venv/bin/pip" install -q --upgrade pip

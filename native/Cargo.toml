@@ -1,0 +1,18 @@
+[package]
+name = "kamera-core"
+version = "1.1.0"
+edition = "2021"
+license = "MIT"
+description = "Pixel and audio-level work for Kamera, behind a plain C ABI"
+
+[lib]
+name = "kamera_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+rayon = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

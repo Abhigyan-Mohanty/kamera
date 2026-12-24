@@ -5,7 +5,10 @@ live filters, and full control of your camera's hardware settings, all in one
 window.
 
 It has just **two dependencies**: Qt for Python (`PySide6-Addons`, which pulls in
-`PySide6-Essentials`) and `numpy`. You don't need OpenCV, a system ffmpeg,
+`PySide6-Essentials`) and `numpy`. The per-pixel work (frame decoding, filters, adjustments,
+mirroring, motion and level meters) is a small Rust library in `native/`, which `install.sh`
+builds if Rust is installed. Without it Kamera falls back to numpy, with the same results at a
+lower speed. You don't need OpenCV, a system ffmpeg,
 GStreamer plugins or PortAudio. Qt's own multimedia stack handles the camera,
 the microphone and video encoding. Camera hardware controls go straight to the
 kernel's V4L2 API from pure Python.
@@ -52,7 +55,7 @@ What you see is what you get. Filters, zoom and stamps are applied to the saved 
 - Gallery strip of your captures, plus a built-in viewer for photos and videos (play, step through, copy, delete to trash)
 - Dark UI, fullscreen mode, a resolution/FPS overlay, and shutter and timer sounds
 - Remembers all your settings, the last camera and mode, and the window layout
-- Frames are processed on a background thread, with filters split across CPU cores, so the UI never stutters
+- Frames are processed on background threads by native AVX2 code split across CPU cores, so the UI never stutters
 
 ## Install
 
@@ -71,6 +74,17 @@ Then launch **Kamera** from your app menu, or run `kamera`.
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python -m kamera
 ```
+
+To use the native library this way too, build it once:
+
+```bash
+(cd native && cargo build --release) && cp native/target/release/libkamera_core.so kamera/
+```
+
+`python tests/test_native.py` compares it with the numpy code (`--bench` for speed), and
+`python tests/test_app.py` runs the whole window offscreen. Neither touches a camera or
+microphone. `KAMERA_NO_NATIVE=1` switches the library off. If `libturbojpeg.so.0` is
+installed, MJPEG frames are decoded with it, otherwise by Qt.
 
 Requirements: Linux, Python ≥ 3.9 and a V4L2 webcam. PySide6 6.8 or newer is
 needed for video recording. On X11, Qt also needs the `libxcb-cursor0` system

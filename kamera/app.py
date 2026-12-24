@@ -27,8 +27,8 @@ except ImportError:  # pragma: no cover
 from . import __version__
 from .audio import AUTO, DEFAULT, MicDirectory, MicMonitor
 from .encoders import CODECS, H264Probe
-from .filters import FILTERS
-from .processing import FramePipeline, Look, Result, filter_thumbnails
+from .native import FILTER_IDS as FILTERS
+from .processing import FramePipeline, Look, Result, filter_thumbnails, motion_level
 from .sounds import Sounds
 from .widgets import (PHOTO_EXT, VIDEO_EXT, Gallery, HardwareControls, LevelBar, ShutterButton, Viewer,
                       Viewfinder, thumb_path_for, trash_file)
@@ -759,8 +759,8 @@ class MainWindow(QMainWindow):
             self._on_base_preview(res.preview)
         if res.motion_gray is not None:
             prev, self._prev_motion = self._prev_motion, res.motion_gray
-            if prev is not None and prev.shape == res.motion_gray.shape:
-                self._on_motion(float((abs(res.motion_gray - prev) > 28).mean()))
+            if prev is not None:
+                self._on_motion(motion_level(prev, res.motion_gray))
         self._fps_frames += 1
         now = time.monotonic()
         if now - self._fps_t >= 1.0:
